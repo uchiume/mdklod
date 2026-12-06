@@ -1,0 +1,18 @@
+# Visual Studio
+.vs/
+x64/
+Debug/
+Release/
+*.vcxproj.user
+*.aps
+*.VC.db
+*.VC.opendb
+*.ipch
+
+# Editor settings (machine-specific)
+.vscode/
+
+# Output of test runs
+*.bin
+*.glb
+*.gltf
