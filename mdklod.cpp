@@ -29,6 +29,7 @@ namespace fs = std::experimental::filesystem;
 #endif
 #endif
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -73,6 +74,9 @@ namespace
 
 		// 最後のLODを使う画面占有率の下限 (0 = カリングしない)
 		double cullCoverage = 0.0;
+
+		// 0以外なら確認用モード: LODを追加せず、各ノードのメッシュをこのLODレベルに差し替える
+		size_t previewLevel = 0;
 	};
 
 	//--------------------------------------------------------------------------
@@ -98,6 +102,9 @@ namespace
 			L"        Keep open borders fixed (avoids cracks at seams, lower reduction)\n"
 			L"  --cull <coverage>\n"
 			L"        Do not draw below this screen coverage (default 0 = never cull)\n"
+			L"  --preview <level>\n"
+			L"        Quality check mode: do not add MSFT_lod, replace each node's mesh\n"
+			L"        with the mesh of the given LOD level (1 = LOD1, ...)\n"
 			L"  -h, --help\n"
 			L"        Show this help\n"
 			L"\n"
@@ -189,6 +196,10 @@ namespace
 		{
 			throw std::invalid_argument("--cull must be >= 0 and smaller than the last LOD coverage");
 		}
+		if (s.previewLevel > s.levels.size())
+		{
+			throw std::invalid_argument("--preview must be in [1, " + std::to_string(s.levels.size()) + "]");
+		}
 	}
 
 	// argv[3]以降のオプションを解析する。ヘルプ表示時はfalseを返す
@@ -228,6 +239,15 @@ namespace
 			{
 				settings.cullCoverage = ParseNumber(nextValue(), L"--cull");
 			}
+			else if (arg == L"--preview")
+			{
+				const double level = ParseNumber(nextValue(), L"--preview");
+				if (!(level >= 1.0 && level <= 1000.0 && level == static_cast<double>(static_cast<size_t>(level))))
+				{
+					throw std::invalid_argument("--preview must be an integer >= 1");
+				}
+				settings.previewLevel = static_cast<size_t>(level);
+			}
 			else
 			{
 				throw std::invalid_argument("unknown option: " + fs::path(arg).u8string());
@@ -253,6 +273,10 @@ namespace
 		std::cout << "  min-reduction=" << s.minReduction
 			<< " lock-border=" << (s.lockBorder ? "on" : "off")
 			<< " cull=" << s.cullCoverage << "\n";
+		if (s.previewLevel > 0)
+		{
+			std::cout << "  preview: LOD" << s.previewLevel << " only (MSFT_lod is not added)\n";
+		}
 	}
 
 	//--------------------------------------------------------------------------
@@ -706,10 +730,10 @@ namespace
 		return targets;
 	}
 
-	// LODメッシュとLODノードを追加し、各ノードにMSFT_lodを設定する
-	void AddLods(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings)
+	// メッシュ毎にLODメッシュを追加する (同じメッシュを使うノード間で共有)。
+	// 戻り値: 元メッシュID → LOD1, LOD2, ... のメッシュID
+	std::map<std::string, std::vector<std::string>> AddLodMeshes(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin)
 	{
-		// メッシュ毎にLODメッシュを作る (同じメッシュを使うノード間で共有)
 		std::map<std::string, std::vector<std::string>> lodMeshIds;
 		for (const auto& [meshId, lod] : meshLods)
 		{
@@ -745,6 +769,23 @@ namespace
 				ids.push_back(document.meshes.Append(std::move(lodMesh), AppendIdPolicy::GenerateOnEmpty).id);
 			}
 		}
+		return lodMeshIds;
+	}
+
+	size_t CountLodMeshes(const std::map<std::string, std::vector<std::string>>& lodMeshIds)
+	{
+		size_t c = 0;
+		for (const auto& m : lodMeshIds)
+		{
+			c += m.second.size();
+		}
+		return c;
+	}
+
+	// LODメッシュとLODノードを追加し、各ノードにMSFT_lodを設定する
+	void AddLods(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings)
+	{
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin);
 
 		// ノード毎にLODノードを作ってMSFT_lodを設定する
 		const std::set<std::string> targetNodes = CollectTargetNodes(document);
@@ -804,8 +845,42 @@ namespace
 			document.extensionsUsed.insert("MSFT_lod");
 		}
 
-		std::cout << "Added: LOD meshes=" << [&] { size_t c = 0; for (auto& m : lodMeshIds) c += m.second.size(); return c; }()
+		std::cout << "Added: LOD meshes=" << CountLodMeshes(lodMeshIds)
 			<< " LOD nodes=" << lodNodeCount << "\n";
+	}
+
+	// 確認用: LODメッシュを追加し、各ノードのメッシュを指定レベルのLODメッシュに差し替える。
+	// 元のメッシュはどこからも参照されなくなるが、ドキュメントには残す。
+	// 削減が止まって指定レベルまで作られなかったメッシュは、作られた最後のLOD(無ければ元のメッシュ)を使う。
+	void ApplyPreviewLod(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings)
+	{
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin);
+
+		size_t replaced = 0;
+		size_t fallback = 0;
+		for (const auto& nodeId : CollectTargetNodes(document))
+		{
+			Node node = document.nodes.Get(nodeId);
+			auto it = lodMeshIds.find(node.meshId);
+			if (it == lodMeshIds.end() || it->second.empty())
+			{
+				++fallback;
+				continue;
+			}
+
+			const size_t level = (std::min)(settings.previewLevel, it->second.size());
+			if (level < settings.previewLevel)
+			{
+				++fallback;
+			}
+			node.meshId = it->second[level - 1];
+			document.nodes.Replace(std::move(node));
+			++replaced;
+		}
+
+		std::cout << "Preview LOD" << settings.previewLevel << ": LOD meshes=" << CountLodMeshes(lodMeshIds)
+			<< " replaced nodes=" << replaced
+			<< " (nodes using a higher-detail mesh because LOD" << settings.previewLevel << " was not generated: " << fallback << ")\n";
 	}
 
 	//--------------------------------------------------------------------------
@@ -958,6 +1033,12 @@ int _tmain(int argc, _TCHAR* argv[])
 
 		PrintSettings(settings);
 
+		// 確認用モードでは指定レベルより先のLODは不要
+		if (settings.previewLevel > 0)
+		{
+			settings.levels.resize(settings.previewLevel);
+		}
+
 		// 1. LOD用インデックスを生成 (元バッファを読むので詰め直しより先に行う)
 		//    対象ノードが使っているメッシュだけを処理する
 		std::set<std::string> targetMeshes;
@@ -983,7 +1064,15 @@ int _tmain(int argc, _TCHAR* argv[])
 		RepackBuffers(document, *reader, bin);
 
 		// 3. LODメッシュ/ノードを追加してMSFT_lodを設定
-		AddLods(document, meshLods, bin, settings);
+		//    (確認用モードでは各ノードのメッシュを指定レベルのLODに差し替えるだけ)
+		if (settings.previewLevel > 0)
+		{
+			ApplyPreviewLod(document, meshLods, bin, settings);
+		}
+		else
+		{
+			AddLods(document, meshLods, bin, settings);
+		}
 
 		// 4. 書き出し
 		WriteDocument(document, bin, inPath, outPath);

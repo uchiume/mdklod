@@ -48,6 +48,7 @@ mdklod <input.gltf|glb> <output.gltf|glb> [options]
 | `--min-reduction <value>` | 前の LOD からインデックス数がこの比率以下にならなければ、以降の LOD を生成しない（0 < value ≤ 1、既定 0.9） |
 | `--lock-border` | 開いた境界を固定する（継ぎ目のひび割れ防止、ただし削減率は下がる） |
 | `--cull <coverage>` | 画面占有率がこれを下回ると描画しない（既定 0 = カリングしない） |
+| `--preview <level>` | 品質確認用モード。`MSFT_lod` を追加せず、各ノードのメッシュを指定レベルの LOD メッシュに差し替えて出力する（1 = LOD1、`--lod` で指定した段数以下） |
 | `-h`, `--help` | ヘルプを表示 |
 
 `--lod` の各値:
@@ -70,6 +71,9 @@ mdklod <input.gltf|glb> <output.gltf|glb> [options]
 rem 既定の設定で LOD を追加
 mdklod model.gltf model_lod.gltf
 
+rem 品質確認用に LOD2 のメッシュだけで表示される glTF を出力
+mdklod model.gltf model_lod2.gltf --preview 2
+
 rem 2 段の LOD、画面占有率 1% 未満はカリング、継ぎ目を固定、GLB で出力
 mdklod model.gltf model_lod.glb --lod 0.4,0.05,0.2 --lod 0.1,0.3,0.05 --cull 0.01 --lock-border
 ```
@@ -78,6 +82,7 @@ mdklod model.gltf model_lod.glb --lod 0.4,0.05,0.2 --lod 0.1,0.3,0.05 --cull 0.0
 
 - 三角形リスト（mode 4）以外のプリミティブは簡略化せず、全 LOD でそのまま使います。
 - 削減がほとんど進まないメッシュ（箱などの単純な形状）には LOD を付けません。途中で削減が止まったメッシュは LOD の段数が少なくなり、`MSFT_screencoverage` の末尾には `--cull` の値が入ります。
+- `--preview` では元のメッシュもファイルに残りますが、ノードからは参照されません。指定レベルまで LOD が作られなかったメッシュは、作られた最後の LOD（1 つも無ければ元のメッシュ）で表示されます。
 - `--lock-border` を指定しない場合、マテリアルごとに分かれたプリミティブの境界がわずかにずれ、遠景でひび割れが見えることがあります。
 
 ## ビルド
