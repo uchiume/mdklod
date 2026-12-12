@@ -30,6 +30,8 @@ namespace fs = std::experimental::filesystem;
 #endif
 
 #include <algorithm>
+#include <cfloat>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -38,6 +40,7 @@ namespace fs = std::experimental::filesystem;
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace Microsoft::glTF;
@@ -77,6 +80,11 @@ namespace
 
 		// 0以外なら確認用モード: LODを追加せず、各ノードのメッシュをこのLODレベルに差し替える
 		size_t previewLevel = 0;
+
+		// trueならLODプリミティブの頂点データを元メッシュと共有せず、使う頂点だけを新しいaccessorにコピーする。
+		// glTF-Toolkit等のDraco圧縮はプリミティブ毎に頂点とインデックスをまとめて符号化するため、
+		// メッシュ間でaccessorを共有していると圧縮できない
+		bool separateVertices = false;
 	};
 
 	//--------------------------------------------------------------------------
@@ -105,6 +113,9 @@ namespace
 			L"  --preview <level>\n"
 			L"        Quality check mode: do not add MSFT_lod, replace each node's mesh\n"
 			L"        with the mesh of the given LOD level (1 = LOD1, ...)\n"
+			L"  --separate-vertices\n"
+			L"        Do not share vertex data between the original mesh and its LOD meshes;\n"
+			L"        copy only the vertices each LOD primitive uses (needed for Draco compression)\n"
 			L"  -h, --help\n"
 			L"        Show this help\n"
 			L"\n"
@@ -248,6 +259,10 @@ namespace
 				}
 				settings.previewLevel = static_cast<size_t>(level);
 			}
+			else if (arg == L"--separate-vertices")
+			{
+				settings.separateVertices = true;
+			}
 			else
 			{
 				throw std::invalid_argument("unknown option: " + fs::path(arg).u8string());
@@ -272,7 +287,8 @@ namespace
 		}
 		std::cout << "  min-reduction=" << s.minReduction
 			<< " lock-border=" << (s.lockBorder ? "on" : "off")
-			<< " cull=" << s.cullCoverage << "\n";
+			<< " cull=" << s.cullCoverage
+			<< " separate-vertices=" << (s.separateVertices ? "on" : "off") << "\n";
 		if (s.previewLevel > 0)
 		{
 			std::cout << "  preview: LOD" << s.previewLevel << " only (MSFT_lod is not added)\n";
@@ -431,6 +447,174 @@ namespace
 		accessor.count = indices.size();
 		accessor.type = TYPE_SCALAR;
 		return document.accessors.Append(std::move(accessor), AppendIdPolicy::GenerateOnEmpty).id;
+	}
+
+	//--------------------------------------------------------------------------
+	// 頂点データのコピー (--separate-vertices)
+	//--------------------------------------------------------------------------
+
+	// 頂点属性accessorの内容。bufferViewは詰め直しで元バッファを指さなくなるので、その前に読んでおく
+	struct VertexAttribute
+	{
+		AccessorType type = TYPE_UNKNOWN;
+		ComponentType componentType = COMPONENT_UNKNOWN;
+		bool normalized = false;
+		bool hasMinMax = false;        // 元accessorがmin/maxを持っていたか (POSITIONは必須)
+		size_t elementSize = 0;        // 1頂点分のバイト数
+		size_t count = 0;              // 頂点数
+		std::vector<uint8_t> bytes;    // count * elementSize (隙間なく詰めた状態)
+	};
+
+	// LODプリミティブの頂点コピーに使う元データ
+	struct SeparateSource
+	{
+		std::map<std::string, VertexAttribute> attributes;       // accessor ID → 内容
+		std::map<std::string, std::vector<uint32_t>> indices;    // そのまま使うプリミティブのインデックス (accessor ID → 内容)
+	};
+
+	template<typename T>
+	std::vector<uint8_t> ReadAccessorBytes(const Document& document, const GLTFResourceReader& reader, const Accessor& accessor)
+	{
+		const std::vector<T> values = reader.ReadBinaryData<T>(document, accessor);
+		std::vector<uint8_t> bytes(values.size() * sizeof(T));
+		if (!bytes.empty())
+		{
+			std::memcpy(bytes.data(), values.data(), bytes.size());
+		}
+		return bytes;
+	}
+
+	// sparseやインターリーブはSDKが展開するので、結果は常に隙間なく詰めた配列になる
+	VertexAttribute ReadVertexAttribute(const Document& document, const GLTFResourceReader& reader, const std::string& accessorId)
+	{
+		const Accessor& accessor = document.accessors.Get(accessorId);
+
+		VertexAttribute attr;
+		attr.type = accessor.type;
+		attr.componentType = accessor.componentType;
+		attr.normalized = accessor.normalized;
+		attr.hasMinMax = !accessor.min.empty() && !accessor.max.empty();
+		attr.elementSize = Accessor::GetComponentTypeSize(accessor.componentType) * Accessor::GetTypeCount(accessor.type);
+		attr.count = accessor.count;
+
+		switch (accessor.componentType)
+		{
+		case COMPONENT_BYTE:           attr.bytes = ReadAccessorBytes<int8_t>(document, reader, accessor); break;
+		case COMPONENT_UNSIGNED_BYTE:  attr.bytes = ReadAccessorBytes<uint8_t>(document, reader, accessor); break;
+		case COMPONENT_SHORT:          attr.bytes = ReadAccessorBytes<int16_t>(document, reader, accessor); break;
+		case COMPONENT_UNSIGNED_SHORT: attr.bytes = ReadAccessorBytes<uint16_t>(document, reader, accessor); break;
+		case COMPONENT_UNSIGNED_INT:   attr.bytes = ReadAccessorBytes<uint32_t>(document, reader, accessor); break;
+		case COMPONENT_FLOAT:          attr.bytes = ReadAccessorBytes<float>(document, reader, accessor); break;
+		default:
+			throw std::runtime_error("unsupported component type in accessor " + accessorId);
+		}
+
+		if (attr.elementSize == 0 || attr.bytes.size() != attr.count * attr.elementSize)
+		{
+			throw std::runtime_error("unexpected data size in accessor " + accessorId);
+		}
+		return attr;
+	}
+
+	// 成分1つを数値として読む (min/maxの計算用。正規化型も元の整数値のまま扱う)
+	double ReadComponent(const uint8_t* p, ComponentType componentType)
+	{
+		switch (componentType)
+		{
+		case COMPONENT_BYTE:           { int8_t v;   std::memcpy(&v, p, sizeof(v)); return v; }
+		case COMPONENT_UNSIGNED_BYTE:  { uint8_t v;  std::memcpy(&v, p, sizeof(v)); return v; }
+		case COMPONENT_SHORT:          { int16_t v;  std::memcpy(&v, p, sizeof(v)); return v; }
+		case COMPONENT_UNSIGNED_SHORT: { uint16_t v; std::memcpy(&v, p, sizeof(v)); return v; }
+		case COMPONENT_UNSIGNED_INT:   { uint32_t v; std::memcpy(&v, p, sizeof(v)); return v; }
+		case COMPONENT_FLOAT:          { float v;    std::memcpy(&v, p, sizeof(v)); return v; }
+		default:                       return 0.0;
+		}
+	}
+
+	// 指定した頂点 (元accessor上の番号) だけを並べたbufferView+accessorを追加し、accessorのIDを返す。
+	// 頂点属性の各要素は4バイト境界に揃える必要があるので、要素サイズが4の倍数でなければbyteStrideを付ける
+	std::string AddGatheredAccessor(Document& document, BinaryBuilder& bin, const VertexAttribute& attr, const std::vector<uint32_t>& vertices)
+	{
+		const size_t stride = (attr.elementSize + 3U) & ~size_t(3U);
+		std::vector<uint8_t> data(vertices.size() * stride, 0);
+		for (size_t k = 0; k < vertices.size(); ++k)
+		{
+			if (vertices[k] >= attr.count)
+			{
+				throw std::runtime_error("vertex index out of range");
+			}
+			std::memcpy(&data[k * stride], &attr.bytes[vertices[k] * attr.elementSize], attr.elementSize);
+		}
+
+		BufferView view = bin.Append(data.data(), data.size());
+		view.target = BufferViewTarget::ARRAY_BUFFER;
+		if (stride != attr.elementSize)
+		{
+			view.byteStride = stride;
+		}
+		const std::string viewId = document.bufferViews.Append(std::move(view), AppendIdPolicy::GenerateOnEmpty).id;
+
+		Accessor accessor;
+		accessor.bufferViewId = viewId;
+		accessor.byteOffset = 0;
+		accessor.componentType = attr.componentType;
+		accessor.normalized = attr.normalized;
+		accessor.count = vertices.size();
+		accessor.type = attr.type;
+
+		if (attr.hasMinMax && !vertices.empty())
+		{
+			const size_t components = Accessor::GetTypeCount(attr.type);
+			const size_t componentSize = Accessor::GetComponentTypeSize(attr.componentType);
+			std::vector<double> mn(components, DBL_MAX), mx(components, -DBL_MAX);
+			for (uint32_t v : vertices)
+			{
+				const uint8_t* p = &attr.bytes[v * attr.elementSize];
+				for (size_t c = 0; c < components; ++c)
+				{
+					const double value = ReadComponent(p + c * componentSize, attr.componentType);
+					mn[c] = (std::min)(mn[c], value);
+					mx[c] = (std::max)(mx[c], value);
+				}
+			}
+			for (size_t c = 0; c < components; ++c)
+			{
+				accessor.min.push_back(static_cast<float>(mn[c]));
+				accessor.max.push_back(static_cast<float>(mx[c]));
+			}
+		}
+
+		return document.accessors.Append(std::move(accessor), AppendIdPolicy::GenerateOnEmpty).id;
+	}
+
+	// 2つ以上のプリミティブから参照されているaccessorの数 (Draco圧縮できない入力の警告用)
+	size_t CountSharedAccessors(const Document& document)
+	{
+		std::map<std::string, size_t> uses;
+		for (const auto& mesh : document.meshes.Elements())
+		{
+			for (const auto& primitive : mesh.primitives)
+			{
+				std::set<std::string> ids;
+				for (const auto& attribute : primitive.attributes)
+				{
+					ids.insert(attribute.second);
+				}
+				for (const auto& target : primitive.targets)
+				{
+					ids.insert(target.positionsAccessorId);
+					ids.insert(target.normalsAccessorId);
+					ids.insert(target.tangentsAccessorId);
+				}
+				ids.insert(primitive.indicesAccessorId);
+				ids.erase(std::string());
+				for (const auto& id : ids)
+				{
+					++uses[id];
+				}
+			}
+		}
+		return static_cast<size_t>(std::count_if(uses.begin(), uses.end(), [](const auto& u) { return u.second > 1; }));
 	}
 
 	//--------------------------------------------------------------------------
@@ -662,6 +846,102 @@ namespace
 		return result;
 	}
 
+	// LODメッシュの頂点コピーに必要な元データを読む (--separate-vertices)。詰め直しより先に呼ぶこと
+	SeparateSource ReadSeparateSource(const Document& document, const GLTFResourceReader& reader, const std::map<std::string, MeshLod>& meshLods)
+	{
+		SeparateSource source;
+		auto readAttribute = [&](const std::string& accessorId)
+		{
+			if (!accessorId.empty() && !source.attributes.count(accessorId))
+			{
+				source.attributes.emplace(accessorId, ReadVertexAttribute(document, reader, accessorId));
+			}
+		};
+
+		for (const auto& [meshId, lod] : meshLods)
+		{
+			const Mesh& mesh = document.meshes.Get(meshId);
+			for (size_t i = 0; i < mesh.primitives.size(); ++i)
+			{
+				const MeshPrimitive& primitive = mesh.primitives[i];
+				for (const auto& attribute : primitive.attributes)
+				{
+					readAttribute(attribute.second);
+				}
+				for (const auto& target : primitive.targets)
+				{
+					readAttribute(target.positionsAccessorId);
+					readAttribute(target.normalsAccessorId);
+					readAttribute(target.tangentsAccessorId);
+				}
+
+				// 簡略化しない (Keep) プリミティブは元のインデックスもコピーする
+				const bool keep = std::any_of(lod.levels.begin(), lod.levels.end(),
+					[i](const std::vector<PrimitiveLod>& prims) { return prims[i].action == PrimitiveAction::Keep; });
+				if (keep && !primitive.indicesAccessorId.empty() && !source.indices.count(primitive.indicesAccessorId))
+				{
+					source.indices.emplace(primitive.indicesAccessorId, MeshPrimitiveUtils::GetIndices32(document, reader, primitive));
+				}
+			}
+		}
+		return source;
+	}
+
+	// LODプリミティブの頂点属性を、使う頂点だけのaccessorに置き換える (--separate-vertices)。
+	// globalIndices : 元accessor上の頂点番号によるインデックス (インデックスなしのプリミティブは空)
+	void SeparatePrimitiveVertices(Document& document, BinaryBuilder& bin, const SeparateSource& source, MeshPrimitive& primitive,
+		const std::vector<uint32_t>& globalIndices, bool hasIndices)
+	{
+		if (primitive.attributes.empty())
+		{
+			return;
+		}
+		const VertexAttribute& first = source.attributes.at(primitive.attributes.begin()->second);
+
+		// 使う頂点を初出順に並べる (インデックスなしなら全頂点をそのまま)
+		std::vector<uint32_t> vertices;
+		std::vector<uint32_t> localIndices;
+		if (hasIndices)
+		{
+			std::unordered_map<uint32_t, uint32_t> remap;
+			remap.reserve(globalIndices.size());
+			localIndices.reserve(globalIndices.size());
+			for (uint32_t g : globalIndices)
+			{
+				auto [it, inserted] = remap.emplace(g, static_cast<uint32_t>(vertices.size()));
+				if (inserted)
+				{
+					vertices.push_back(g);
+				}
+				localIndices.push_back(it->second);
+			}
+		}
+		else
+		{
+			vertices.resize(first.count);
+			std::iota(vertices.begin(), vertices.end(), 0U);
+		}
+
+		for (auto& attribute : primitive.attributes)
+		{
+			attribute.second = AddGatheredAccessor(document, bin, source.attributes.at(attribute.second), vertices);
+		}
+		for (auto& target : primitive.targets)
+		{
+			for (std::string* id : { &target.positionsAccessorId, &target.normalsAccessorId, &target.tangentsAccessorId })
+			{
+				if (!id->empty())
+				{
+					*id = AddGatheredAccessor(document, bin, source.attributes.at(*id), vertices);
+				}
+			}
+		}
+		if (hasIndices)
+		{
+			primitive.indicesAccessorId = AddIndexAccessor(document, bin, localIndices, vertices.size());
+		}
+	}
+
 	// extrasのJSONにMSFT_screencoverageを設定する (既存のextrasは保持)
 	std::string SetScreenCoverage(const std::string& extras, const std::vector<double>& coverages)
 	{
@@ -731,8 +1011,10 @@ namespace
 	}
 
 	// メッシュ毎にLODメッシュを追加する (同じメッシュを使うノード間で共有)。
+	// separateがnullなら頂点データは元メッシュと共有し、インデックスだけを追加する。
 	// 戻り値: 元メッシュID → LOD1, LOD2, ... のメッシュID
-	std::map<std::string, std::vector<std::string>> AddLodMeshes(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin)
+	std::map<std::string, std::vector<std::string>> AddLodMeshes(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin,
+		const SeparateSource* separate)
 	{
 		std::map<std::string, std::vector<std::string>> lodMeshIds;
 		for (const auto& [meshId, lod] : meshLods)
@@ -758,7 +1040,24 @@ namespace
 					}
 
 					MeshPrimitive primitive = mesh.primitives[i];
-					if (p.action == PrimitiveAction::Replace)
+					if (separate)
+					{
+						// 頂点データも含めてこのプリミティブ専用のaccessorにする
+						if (p.action == PrimitiveAction::Replace)
+						{
+							SeparatePrimitiveVertices(document, bin, *separate, primitive, p.indices, true);
+							primitive.mode = MESH_TRIANGLES;
+						}
+						else if (primitive.indicesAccessorId.empty())
+						{
+							SeparatePrimitiveVertices(document, bin, *separate, primitive, {}, false);
+						}
+						else
+						{
+							SeparatePrimitiveVertices(document, bin, *separate, primitive, separate->indices.at(primitive.indicesAccessorId), true);
+						}
+					}
+					else if (p.action == PrimitiveAction::Replace)
 					{
 						primitive.indicesAccessorId = AddIndexAccessor(document, bin, p.indices, p.vertexCount);
 						primitive.mode = MESH_TRIANGLES;
@@ -783,9 +1082,10 @@ namespace
 	}
 
 	// LODメッシュとLODノードを追加し、各ノードにMSFT_lodを設定する
-	void AddLods(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings)
+	void AddLods(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings,
+		const SeparateSource* separate)
 	{
-		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin);
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate);
 
 		// ノード毎にLODノードを作ってMSFT_lodを設定する
 		const std::set<std::string> targetNodes = CollectTargetNodes(document);
@@ -852,9 +1152,10 @@ namespace
 	// 確認用: LODメッシュを追加し、各ノードのメッシュを指定レベルのLODメッシュに差し替える。
 	// 元のメッシュはどこからも参照されなくなるが、ドキュメントには残す。
 	// 削減が止まって指定レベルまで作られなかったメッシュは、作られた最後のLOD(無ければ元のメッシュ)を使う。
-	void ApplyPreviewLod(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings)
+	void ApplyPreviewLod(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings,
+		const SeparateSource* separate)
 	{
-		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin);
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate);
 
 		size_t replaced = 0;
 		size_t fallback = 0;
@@ -1058,6 +1359,20 @@ int _tmain(int argc, _TCHAR* argv[])
 			}
 		}
 
+		// LODメッシュの頂点をコピーする場合は、元の頂点データも詰め直し前に読んでおく
+		std::unique_ptr<SeparateSource> separate;
+		if (settings.separateVertices)
+		{
+			separate = std::make_unique<SeparateSource>(ReadSeparateSource(document, *reader, meshLods));
+
+			const size_t shared = CountSharedAccessors(document);
+			if (shared > 0)
+			{
+				std::cerr << "Warning: " << shared << " accessors of the input are shared by more than one primitive;"
+					" the output cannot be Draco-compressed by glTF-Toolkit unless the input is fixed\n";
+			}
+		}
+
 		// 2. 既存データを1つのバッファに詰め直す
 		BinaryBuilder bin;
 		bin.bufferId = IsGlb(outPath) ? GLB_BUFFER_ID : "0";
@@ -1067,11 +1382,11 @@ int _tmain(int argc, _TCHAR* argv[])
 		//    (確認用モードでは各ノードのメッシュを指定レベルのLODに差し替えるだけ)
 		if (settings.previewLevel > 0)
 		{
-			ApplyPreviewLod(document, meshLods, bin, settings);
+			ApplyPreviewLod(document, meshLods, bin, settings, separate.get());
 		}
 		else
 		{
-			AddLods(document, meshLods, bin, settings);
+			AddLods(document, meshLods, bin, settings, separate.get());
 		}
 
 		// 4. 書き出し
