@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "version.h"
 
 #include <GLTFSDK/GLTF.h>
 #include <GLTFSDK/GLTFResourceReader.h>
@@ -81,10 +82,16 @@ namespace
 		// 0以外なら確認用モード: LODを追加せず、各ノードのメッシュをこのLODレベルに差し替える
 		size_t previewLevel = 0;
 
-		// trueならLODプリミティブの頂点データを元メッシュと共有せず、使う頂点だけを新しいaccessorにコピーする。
-		// glTF-Toolkit等のDraco圧縮はプリミティブ毎に頂点とインデックスをまとめて符号化するため、
-		// メッシュ間でaccessorを共有していると圧縮できない
-		bool separateVertices = false;
+		// trueならglTF-ToolkitでDraco圧縮できる形に直す (--draco-ready, 別名 --separate-vertices)。
+		// Toolkitはプリミティブ毎に頂点とインデックスをまとめて符号化するので、次のものがあると失敗するか壊れた結果になる:
+		//   - 複数のプリミティブが共有するaccessor → プリミティブ毎に使う頂点だけを専用のaccessorにコピーする
+		//   - 縮退した三角形しかないプリミティブ (Dracoが縮退三角形を除くと面がなくなる) → 縮退三角形を除き、空になれば削除
+		//   - インデックスのないプリミティブ、triangle strip/fan → 三角形リストのインデックスにする
+		// LODメッシュも同じ形で作る
+		bool dracoReady = false;
+
+		// trueならLODを追加しない (--draco-ready の前処理だけを行う)
+		bool noLod = false;
 	};
 
 	//--------------------------------------------------------------------------
@@ -94,6 +101,7 @@ namespace
 	{
 		const LodSettings def;
 		std::wcerr <<
+			L"mdklod " _CRT_WIDE(MDKLOD_VERSION_STRING) L"\n"
 			L"Usage: mdklod <input.gltf|glb> <output.gltf|glb> [options]\n"
 			L"\n"
 			L"Options:\n"
@@ -113,9 +121,14 @@ namespace
 			L"  --preview <level>\n"
 			L"        Quality check mode: do not add MSFT_lod, replace each node's mesh\n"
 			L"        with the mesh of the given LOD level (1 = LOD1, ...)\n"
-			L"  --separate-vertices\n"
-			L"        Do not share vertex data between the original mesh and its LOD meshes;\n"
-			L"        copy only the vertices each LOD primitive uses (needed for Draco compression)\n"
+			L"  --draco-ready (alias: --separate-vertices)\n"
+			L"        Make the output compressible with glTF-Toolkit (-compress-meshes):\n"
+			L"        give each primitive its own accessors with only the vertices it uses,\n"
+			L"        remove degenerate triangles (and primitives/meshes left empty),\n"
+			L"        convert non-indexed primitives and triangle strips/fans to indexed triangle lists,\n"
+			L"        and remove data no longer used. Applies to the original meshes and the LOD meshes\n"
+			L"  --no-lod\n"
+			L"        Do not add LODs; only do the --draco-ready processing (requires --draco-ready)\n"
 			L"  -h, --help\n"
 			L"        Show this help\n"
 			L"\n"
@@ -259,13 +272,29 @@ namespace
 				}
 				settings.previewLevel = static_cast<size_t>(level);
 			}
-			else if (arg == L"--separate-vertices")
+			else if (arg == L"--draco-ready" || arg == L"--separate-vertices")
 			{
-				settings.separateVertices = true;
+				settings.dracoReady = true;
+			}
+			else if (arg == L"--no-lod")
+			{
+				settings.noLod = true;
 			}
 			else
 			{
 				throw std::invalid_argument("unknown option: " + fs::path(arg).u8string());
+			}
+		}
+
+		if (settings.noLod)
+		{
+			if (!settings.dracoReady)
+			{
+				throw std::invalid_argument("--no-lod requires --draco-ready (otherwise there is nothing to do)");
+			}
+			if (!levels.empty() || settings.previewLevel > 0)
+			{
+				throw std::invalid_argument("--no-lod cannot be used with --lod or --preview");
 			}
 		}
 
@@ -279,6 +308,12 @@ namespace
 
 	void PrintSettings(const LodSettings& s)
 	{
+		if (s.noLod)
+		{
+			std::cout << "LOD settings: no LOD (--no-lod)\n";
+			std::cout << "  draco-ready=on\n";
+			return;
+		}
 		std::cout << "LOD settings:\n";
 		for (size_t i = 0; i < s.levels.size(); ++i)
 		{
@@ -288,7 +323,7 @@ namespace
 		std::cout << "  min-reduction=" << s.minReduction
 			<< " lock-border=" << (s.lockBorder ? "on" : "off")
 			<< " cull=" << s.cullCoverage
-			<< " separate-vertices=" << (s.separateVertices ? "on" : "off") << "\n";
+			<< " draco-ready=" << (s.dracoReady ? "on" : "off") << "\n";
 		if (s.previewLevel > 0)
 		{
 			std::cout << "  preview: LOD" << s.previewLevel << " only (MSFT_lod is not added)\n";
@@ -450,7 +485,7 @@ namespace
 	}
 
 	//--------------------------------------------------------------------------
-	// 頂点データのコピー (--separate-vertices)
+	// 頂点データのコピー (--draco-ready)
 	//--------------------------------------------------------------------------
 
 	// 頂点属性accessorの内容。bufferViewは詰め直しで元バッファを指さなくなるので、その前に読んでおく
@@ -465,11 +500,20 @@ namespace
 		std::vector<uint8_t> bytes;    // count * elementSize (隙間なく詰めた状態)
 	};
 
-	// LODプリミティブの頂点コピーに使う元データ
+	// 元のプリミティブのインデックス
+	struct PrimitiveSource
+	{
+		bool valid = true;             // 読めなかった (インデックスが壊れているなど) らfalse。そのプリミティブは削除する
+		bool triangles = true;         // 三角形 (TRIANGLES/STRIP/FAN) ならtrue。点・線ならfalse
+		bool hasIndices = true;        // 点・線でインデックスがなければfalse
+		std::vector<uint32_t> indices; // 三角形なら三角形リストにしたもの、点・線なら元のインデックス (元accessor上の頂点番号)
+	};
+
+	// 頂点コピーに使う元データ
 	struct SeparateSource
 	{
-		std::map<std::string, VertexAttribute> attributes;       // accessor ID → 内容
-		std::map<std::string, std::vector<uint32_t>> indices;    // そのまま使うプリミティブのインデックス (accessor ID → 内容)
+		std::map<std::string, VertexAttribute> attributes;                       // accessor ID → 内容
+		std::map<std::pair<std::string, size_t>, PrimitiveSource> primitives;    // (メッシュID, プリミティブ番号) → インデックス
 	};
 
 	template<typename T>
@@ -532,8 +576,10 @@ namespace
 	}
 
 	// 指定した頂点 (元accessor上の番号) だけを並べたbufferView+accessorを追加し、accessorのIDを返す。
-	// 頂点属性の各要素は4バイト境界に揃える必要があるので、要素サイズが4の倍数でなければbyteStrideを付ける
-	std::string AddGatheredAccessor(Document& document, BinaryBuilder& bin, const VertexAttribute& attr, const std::vector<uint32_t>& vertices)
+	// 頂点属性の各要素は4バイト境界に揃える必要があるので、要素サイズが4の倍数でなければbyteStrideを付ける。
+	// min/maxは元accessorにあったとき、またはforceMinMax (POSITIONは必須) のときに計算する
+	std::string AddGatheredAccessor(Document& document, BinaryBuilder& bin, const VertexAttribute& attr, const std::vector<uint32_t>& vertices,
+		bool forceMinMax = false)
 	{
 		const size_t stride = (attr.elementSize + 3U) & ~size_t(3U);
 		std::vector<uint8_t> data(vertices.size() * stride, 0);
@@ -562,7 +608,7 @@ namespace
 		accessor.count = vertices.size();
 		accessor.type = attr.type;
 
-		if (attr.hasMinMax && !vertices.empty())
+		if ((attr.hasMinMax || forceMinMax) && !vertices.empty())
 		{
 			const size_t components = Accessor::GetTypeCount(attr.type);
 			const size_t componentSize = Accessor::GetComponentTypeSize(attr.componentType);
@@ -587,34 +633,136 @@ namespace
 		return document.accessors.Append(std::move(accessor), AppendIdPolicy::GenerateOnEmpty).id;
 	}
 
-	// 2つ以上のプリミティブから参照されているaccessorの数 (Draco圧縮できない入力の警告用)
-	size_t CountSharedAccessors(const Document& document)
+	// accessorやbufferViewを番号で参照しないことが分かっている拡張。
+	// これ以外の拡張があると、使われなくなったデータを削除したときに番号がずれて壊れるおそれがあるので削除しない
+	bool IsExtensionSafeForCompaction(const std::string& name)
 	{
-		std::map<std::string, size_t> uses;
+		static const char* const safe[] = {
+			"MSFT_lod", "MSFT_texture_dds", "KHR_texture_transform", "KHR_lights_punctual", "KHR_mesh_quantization",
+			"KHR_texture_basisu", "KHR_materials_variants", "EXT_texture_webp", "EXT_texture_avif",
+		};
+		for (const char* s : safe)
+		{
+			if (name == s)
+			{
+				return true;
+			}
+		}
+		return name.compare(0, 14, "KHR_materials_") == 0;
+	}
+
+	// IndexedContainerから、keepに含まれる要素だけを順番を保って残す (Removeは1回ごとに全要素を数え直すので使わない)
+	template<typename T>
+	size_t KeepElements(IndexedContainer<const T>& container, const std::set<std::string>& keep)
+	{
+		std::vector<T> kept;
+		kept.reserve(container.Size());
+		for (const auto& element : container.Elements())
+		{
+			if (keep.count(element.id))
+			{
+				kept.push_back(element);
+			}
+		}
+		const size_t removed = container.Size() - kept.size();
+		if (removed > 0)
+		{
+			container.Clear();
+			for (auto& element : kept)
+			{
+				container.Append(std::move(element), AppendIdPolicy::ThrowOnEmpty);
+			}
+		}
+		return removed;
+	}
+
+	// どこからも使われなくなったaccessorとbufferViewを削除し、バイナリを詰め直す (--draco-ready)
+	void RemoveUnusedData(Document& document, BinaryBuilder& bin)
+	{
+		for (const auto& name : document.extensionsUsed)
+		{
+			if (!IsExtensionSafeForCompaction(name))
+			{
+				std::cerr << "Warning: unused accessors and buffer views are kept because the extension " << name
+					<< " may refer to them by index\n";
+				return;
+			}
+		}
+
+		std::set<std::string> usedAccessors;
 		for (const auto& mesh : document.meshes.Elements())
 		{
 			for (const auto& primitive : mesh.primitives)
 			{
-				std::set<std::string> ids;
 				for (const auto& attribute : primitive.attributes)
 				{
-					ids.insert(attribute.second);
+					usedAccessors.insert(attribute.second);
 				}
 				for (const auto& target : primitive.targets)
 				{
-					ids.insert(target.positionsAccessorId);
-					ids.insert(target.normalsAccessorId);
-					ids.insert(target.tangentsAccessorId);
+					usedAccessors.insert(target.positionsAccessorId);
+					usedAccessors.insert(target.normalsAccessorId);
+					usedAccessors.insert(target.tangentsAccessorId);
 				}
-				ids.insert(primitive.indicesAccessorId);
-				ids.erase(std::string());
-				for (const auto& id : ids)
+				usedAccessors.insert(primitive.indicesAccessorId);
+			}
+		}
+		for (const auto& skin : document.skins.Elements())
+		{
+			usedAccessors.insert(skin.inverseBindMatricesAccessorId);
+		}
+		for (const auto& animation : document.animations.Elements())
+		{
+			for (const auto& sampler : animation.samplers.Elements())
+			{
+				usedAccessors.insert(sampler.inputAccessorId);
+				usedAccessors.insert(sampler.outputAccessorId);
+			}
+		}
+		usedAccessors.erase(std::string());
+
+		std::set<std::string> usedBufferViews;
+		for (const auto& accessor : document.accessors.Elements())
+		{
+			if (usedAccessors.count(accessor.id))
+			{
+				usedBufferViews.insert(accessor.bufferViewId);
+				if (accessor.sparse.count > 0)
 				{
-					++uses[id];
+					usedBufferViews.insert(accessor.sparse.indicesBufferViewId);
+					usedBufferViews.insert(accessor.sparse.valuesBufferViewId);
 				}
 			}
 		}
-		return static_cast<size_t>(std::count_if(uses.begin(), uses.end(), [](const auto& u) { return u.second > 1; }));
+		for (const auto& image : document.images.Elements())
+		{
+			usedBufferViews.insert(image.bufferViewId);
+		}
+		usedBufferViews.erase(std::string());
+
+		const size_t removedAccessors = KeepElements(document.accessors, usedAccessors);
+		const size_t removedViews = KeepElements(document.bufferViews, usedBufferViews);
+
+		// 残ったbufferViewだけでバイナリを作り直す
+		BinaryBuilder packed;
+		packed.bufferId = bin.bufferId;
+		std::vector<BufferView> views;
+		for (const auto& view : document.bufferViews.Elements())
+		{
+			BufferView placed = packed.Append(bin.blob.data() + view.byteOffset, view.byteLength);
+			BufferView newView = view;
+			newView.byteOffset = placed.byteOffset;
+			views.push_back(std::move(newView));
+		}
+		for (auto& view : views)
+		{
+			document.bufferViews.Replace(std::move(view));
+		}
+		const size_t before = bin.blob.size();
+		bin = std::move(packed);
+
+		std::cout << "Removed unused data: accessors=" << removedAccessors << " bufferViews=" << removedViews
+			<< " (binary " << before << " -> " << bin.blob.size() << " bytes)\n";
 	}
 
 	//--------------------------------------------------------------------------
@@ -846,8 +994,8 @@ namespace
 		return result;
 	}
 
-	// LODメッシュの頂点コピーに必要な元データを読む (--separate-vertices)。詰め直しより先に呼ぶこと
-	SeparateSource ReadSeparateSource(const Document& document, const GLTFResourceReader& reader, const std::map<std::string, MeshLod>& meshLods)
+	// 全メッシュの頂点データとインデックスを読む (--draco-ready)。詰め直しより先に呼ぶこと
+	SeparateSource ReadSeparateSource(const Document& document, const GLTFResourceReader& reader)
 	{
 		SeparateSource source;
 		auto readAttribute = [&](const std::string& accessorId)
@@ -858,12 +1006,16 @@ namespace
 			}
 		};
 
-		for (const auto& [meshId, lod] : meshLods)
+		for (const auto& mesh : document.meshes.Elements())
 		{
-			const Mesh& mesh = document.meshes.Get(meshId);
 			for (size_t i = 0; i < mesh.primitives.size(); ++i)
 			{
 				const MeshPrimitive& primitive = mesh.primitives[i];
+				if (primitive.extensions.count("KHR_draco_mesh_compression") ||
+					document.extensionsUsed.count("KHR_draco_mesh_compression"))
+				{
+					throw std::runtime_error("the input is already Draco-compressed (mesh " + mesh.id + ")");
+				}
 				for (const auto& attribute : primitive.attributes)
 				{
 					readAttribute(attribute.second);
@@ -875,19 +1027,47 @@ namespace
 					readAttribute(target.tangentsAccessorId);
 				}
 
-				// 簡略化しない (Keep) プリミティブは元のインデックスもコピーする
-				const bool keep = std::any_of(lod.levels.begin(), lod.levels.end(),
-					[i](const std::vector<PrimitiveLod>& prims) { return prims[i].action == PrimitiveAction::Keep; });
-				if (keep && !primitive.indicesAccessorId.empty() && !source.indices.count(primitive.indicesAccessorId))
+				PrimitiveSource ps;
+				ps.triangles = primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN;
+				try
 				{
-					source.indices.emplace(primitive.indicesAccessorId, MeshPrimitiveUtils::GetIndices32(document, reader, primitive));
+					if (ps.triangles)
+					{
+						// strip/fanは三角形リストに、インデックスがなければ0,1,2,...にする
+						ps.indices = MeshPrimitiveUtils::GetTriangulatedIndices32(document, reader, primitive);
+					}
+					else if (!primitive.indicesAccessorId.empty())
+					{
+						ps.indices = MeshPrimitiveUtils::GetIndices32(document, reader, primitive);
+					}
+					else
+					{
+						ps.hasIndices = false;
+					}
 				}
+				catch (const std::exception& ex)
+				{
+					std::cerr << "Warning: mesh " << mesh.id << " primitive " << i << " is removed (" << ex.what() << ")\n";
+					ps.valid = false;
+					ps.indices.clear();
+				}
+				source.primitives.emplace(std::make_pair(mesh.id, i), std::move(ps));
 			}
 		}
 		return source;
 	}
 
-	// LODプリミティブの頂点属性を、使う頂点だけのaccessorに置き換える (--separate-vertices)。
+	// --draco-ready の処理結果
+	struct DracoReadyStats
+	{
+		size_t degenerateTriangles = 0;   // 縮退していたので除いた三角形
+		size_t invalidTriangles = 0;      // 範囲外のインデックスを持つので除いた三角形
+		size_t removedPrimitives = 0;     // 三角形が残らなかったので削除したプリミティブ
+		size_t removedMeshes = 0;         // プリミティブが残らなかったので削除したメッシュ
+		size_t pointLinePrimitives = 0;   // 点・線のプリミティブ (glTF-Toolkitでは正しく圧縮できない)
+	};
+
+	// プリミティブの頂点属性を、使う頂点だけのaccessorに置き換える。
 	// globalIndices : 元accessor上の頂点番号によるインデックス (インデックスなしのプリミティブは空)
 	void SeparatePrimitiveVertices(Document& document, BinaryBuilder& bin, const SeparateSource& source, MeshPrimitive& primitive,
 		const std::vector<uint32_t>& globalIndices, bool hasIndices)
@@ -924,7 +1104,8 @@ namespace
 
 		for (auto& attribute : primitive.attributes)
 		{
-			attribute.second = AddGatheredAccessor(document, bin, source.attributes.at(attribute.second), vertices);
+			attribute.second = AddGatheredAccessor(document, bin, source.attributes.at(attribute.second), vertices,
+				attribute.first == ACCESSOR_POSITION);
 		}
 		for (auto& target : primitive.targets)
 		{
@@ -932,7 +1113,7 @@ namespace
 			{
 				if (!id->empty())
 				{
-					*id = AddGatheredAccessor(document, bin, source.attributes.at(*id), vertices);
+					*id = AddGatheredAccessor(document, bin, source.attributes.at(*id), vertices, id == &target.positionsAccessorId);
 				}
 			}
 		}
@@ -940,6 +1121,127 @@ namespace
 		{
 			primitive.indicesAccessorId = AddIndexAccessor(document, bin, localIndices, vertices.size());
 		}
+		else
+		{
+			primitive.indicesAccessorId.clear();
+		}
+	}
+
+	// プリミティブをglTF-ToolkitでDraco圧縮できる形にする (--draco-ready)。
+	// indices : 三角形なら三角形リストのインデックス、点・線なら元のインデックス (どちらも元accessor上の頂点番号)
+	// 三角形は範囲外のインデックスを持つものと縮退したものを除く。縮退の判定はDracoと同じく、2つの角の位置がビット単位で同じもの
+	// (Dracoは同じ値の位置をまとめてから、同じ位置を2回使う面を除いて符号化する)。
+	// 戻り値 : 何か残ればtrue。三角形が残らなければfalse (プリミティブを削除する)
+	bool MakeDracoReadyPrimitive(Document& document, BinaryBuilder& bin, const SeparateSource& source, MeshPrimitive& primitive,
+		bool triangles, const std::vector<uint32_t>& indices, bool hasIndices, DracoReadyStats& stats)
+	{
+		if (!triangles)
+		{
+			++stats.pointLinePrimitives;
+			SeparatePrimitiveVertices(document, bin, source, primitive, indices, hasIndices);
+			return true;
+		}
+
+		std::string positionId;
+		if (!primitive.TryGetAttributeAccessorId(ACCESSOR_POSITION, positionId))
+		{
+			++stats.removedPrimitives;   // 位置のない三角形は描けない
+			return false;
+		}
+		const VertexAttribute& position = source.attributes.at(positionId);
+		const size_t size = position.elementSize;
+
+		std::vector<uint32_t> kept;
+		kept.reserve(indices.size());
+		for (size_t t = 0; t + 2 < indices.size(); t += 3)
+		{
+			const uint32_t a = indices[t], b = indices[t + 1], c = indices[t + 2];
+			if (a >= position.count || b >= position.count || c >= position.count)
+			{
+				++stats.invalidTriangles;
+				continue;
+			}
+			const uint8_t* pa = &position.bytes[a * size];
+			const uint8_t* pb = &position.bytes[b * size];
+			const uint8_t* pc = &position.bytes[c * size];
+			if (std::memcmp(pa, pb, size) == 0 || std::memcmp(pb, pc, size) == 0 || std::memcmp(pa, pc, size) == 0)
+			{
+				++stats.degenerateTriangles;
+				continue;
+			}
+			kept.insert(kept.end(), { a, b, c });
+		}
+		if (kept.empty())
+		{
+			++stats.removedPrimitives;
+			return false;
+		}
+
+		primitive.mode = MESH_TRIANGLES;
+		SeparatePrimitiveVertices(document, bin, source, primitive, kept, true);
+		return true;
+	}
+
+	// 元のメッシュをDraco圧縮できる形にする (--draco-ready)。meshIds は入力にあったメッシュ (LODメッシュは含めない)。
+	// プリミティブが残らなかったメッシュは削除し、それを使っていたノードからメッシュ (とスキン・モーフの重み) を外す
+	void MakeMeshesDracoReady(Document& document, BinaryBuilder& bin, const SeparateSource& source, const std::vector<std::string>& meshIds,
+		DracoReadyStats& stats)
+	{
+		std::set<std::string> emptyMeshes;
+		for (const auto& meshId : meshIds)
+		{
+			Mesh mesh = document.meshes.Get(meshId);
+			std::vector<MeshPrimitive> primitives;
+			for (size_t i = 0; i < mesh.primitives.size(); ++i)
+			{
+				const PrimitiveSource& ps = source.primitives.at(std::make_pair(meshId, i));
+				if (!ps.valid)
+				{
+					++stats.removedPrimitives;
+					continue;
+				}
+				MeshPrimitive primitive = mesh.primitives[i];
+				if (MakeDracoReadyPrimitive(document, bin, source, primitive, ps.triangles, ps.indices, ps.hasIndices, stats))
+				{
+					primitives.push_back(std::move(primitive));
+				}
+			}
+
+			if (primitives.empty())
+			{
+				emptyMeshes.insert(meshId);
+				continue;
+			}
+			mesh.primitives = std::move(primitives);
+			document.meshes.Replace(std::move(mesh));
+		}
+
+		if (emptyMeshes.empty())
+		{
+			return;
+		}
+		for (const auto& node : document.nodes.Elements())
+		{
+			if (emptyMeshes.count(node.meshId))
+			{
+				Node changed = node;
+				std::cerr << "Warning: node " << node.id << (node.name.empty() ? "" : " (" + node.name + ")")
+					<< " no longer has a mesh (all its triangles were degenerate)\n";
+				changed.meshId.clear();
+				changed.skinId.clear();     // skin と weights は mesh がないと持てない
+				changed.weights.clear();
+				document.nodes.Replace(std::move(changed));
+			}
+		}
+		std::set<std::string> keep;
+		for (const auto& mesh : document.meshes.Elements())
+		{
+			if (!emptyMeshes.count(mesh.id))
+			{
+				keep.insert(mesh.id);
+			}
+		}
+		stats.removedMeshes += KeepElements(document.meshes, keep);
 	}
 
 	// extrasのJSONにMSFT_screencoverageを設定する (既存のextrasは保持)
@@ -1012,9 +1314,10 @@ namespace
 
 	// メッシュ毎にLODメッシュを追加する (同じメッシュを使うノード間で共有)。
 	// separateがnullなら頂点データは元メッシュと共有し、インデックスだけを追加する。
+	// separateがあれば (--draco-ready) 各プリミティブをDraco圧縮できる形にする (statsに結果を足す)。
 	// 戻り値: 元メッシュID → LOD1, LOD2, ... のメッシュID
 	std::map<std::string, std::vector<std::string>> AddLodMeshes(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin,
-		const SeparateSource* separate)
+		const SeparateSource* separate, DracoReadyStats* stats)
 	{
 		std::map<std::string, std::vector<std::string>> lodMeshIds;
 		for (const auto& [meshId, lod] : meshLods)
@@ -1042,19 +1345,20 @@ namespace
 					MeshPrimitive primitive = mesh.primitives[i];
 					if (separate)
 					{
-						// 頂点データも含めてこのプリミティブ専用のaccessorにする
+						// Draco圧縮できる形にして、頂点データも含めてこのプリミティブ専用のaccessorにする
+						bool kept = false;
 						if (p.action == PrimitiveAction::Replace)
 						{
-							SeparatePrimitiveVertices(document, bin, *separate, primitive, p.indices, true);
-							primitive.mode = MESH_TRIANGLES;
-						}
-						else if (primitive.indicesAccessorId.empty())
-						{
-							SeparatePrimitiveVertices(document, bin, *separate, primitive, {}, false);
+							kept = MakeDracoReadyPrimitive(document, bin, *separate, primitive, true, p.indices, true, *stats);
 						}
 						else
 						{
-							SeparatePrimitiveVertices(document, bin, *separate, primitive, separate->indices.at(primitive.indicesAccessorId), true);
+							const PrimitiveSource& ps = separate->primitives.at(std::make_pair(meshId, i));
+							kept = ps.valid && MakeDracoReadyPrimitive(document, bin, *separate, primitive, ps.triangles, ps.indices, ps.hasIndices, *stats);
+						}
+						if (!kept)
+						{
+							continue;
 						}
 					}
 					else if (p.action == PrimitiveAction::Replace)
@@ -1065,6 +1369,11 @@ namespace
 					lodMesh.primitives.push_back(std::move(primitive));
 				}
 
+				if (lodMesh.primitives.empty())
+				{
+					// 三角形が残らなかった (--draco-ready で縮退した三角形を除いた結果)。これ以降のLODも作らない
+					break;
+				}
 				ids.push_back(document.meshes.Append(std::move(lodMesh), AppendIdPolicy::GenerateOnEmpty).id);
 			}
 		}
@@ -1083,9 +1392,9 @@ namespace
 
 	// LODメッシュとLODノードを追加し、各ノードにMSFT_lodを設定する
 	void AddLods(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings,
-		const SeparateSource* separate)
+		const SeparateSource* separate, DracoReadyStats* stats)
 	{
-		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate);
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate, stats);
 
 		// ノード毎にLODノードを作ってMSFT_lodを設定する
 		const std::set<std::string> targetNodes = CollectTargetNodes(document);
@@ -1153,9 +1462,9 @@ namespace
 	// 元のメッシュはどこからも参照されなくなるが、ドキュメントには残す。
 	// 削減が止まって指定レベルまで作られなかったメッシュは、作られた最後のLOD(無ければ元のメッシュ)を使う。
 	void ApplyPreviewLod(Document& document, const std::map<std::string, MeshLod>& meshLods, BinaryBuilder& bin, const LodSettings& settings,
-		const SeparateSource* separate)
+		const SeparateSource* separate, DracoReadyStats* stats)
 	{
-		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate);
+		const auto lodMeshIds = AddLodMeshes(document, meshLods, bin, separate, stats);
 
 		size_t replaced = 0;
 		size_t fallback = 0;
@@ -1349,27 +1658,29 @@ int _tmain(int argc, _TCHAR* argv[])
 		}
 
 		std::map<std::string, MeshLod> meshLods;
-		PositionCache positionCache;
-		for (const auto& meshId : targetMeshes)
+		if (!settings.noLod)
 		{
-			MeshLod lod = GenerateMeshLod(document, *reader, document.meshes.Get(meshId), settings, positionCache);
-			if (!lod.levels.empty())
+			PositionCache positionCache;
+			for (const auto& meshId : targetMeshes)
 			{
-				meshLods.emplace(meshId, std::move(lod));
+				MeshLod lod = GenerateMeshLod(document, *reader, document.meshes.Get(meshId), settings, positionCache);
+				if (!lod.levels.empty())
+				{
+					meshLods.emplace(meshId, std::move(lod));
+				}
 			}
 		}
 
-		// LODメッシュの頂点をコピーする場合は、元の頂点データも詰め直し前に読んでおく
+		// --draco-ready では全メッシュの頂点データとインデックスも詰め直し前に読んでおく
 		std::unique_ptr<SeparateSource> separate;
-		if (settings.separateVertices)
+		std::vector<std::string> originalMeshIds;
+		DracoReadyStats dracoStats;
+		if (settings.dracoReady)
 		{
-			separate = std::make_unique<SeparateSource>(ReadSeparateSource(document, *reader, meshLods));
-
-			const size_t shared = CountSharedAccessors(document);
-			if (shared > 0)
+			separate = std::make_unique<SeparateSource>(ReadSeparateSource(document, *reader));
+			for (const auto& mesh : document.meshes.Elements())
 			{
-				std::cerr << "Warning: " << shared << " accessors of the input are shared by more than one primitive;"
-					" the output cannot be Draco-compressed by glTF-Toolkit unless the input is fixed\n";
+				originalMeshIds.push_back(mesh.id);
 			}
 		}
 
@@ -1380,16 +1691,37 @@ int _tmain(int argc, _TCHAR* argv[])
 
 		// 3. LODメッシュ/ノードを追加してMSFT_lodを設定
 		//    (確認用モードでは各ノードのメッシュを指定レベルのLODに差し替えるだけ)
-		if (settings.previewLevel > 0)
+		if (settings.noLod)
 		{
-			ApplyPreviewLod(document, meshLods, bin, settings, separate.get());
+			// LODは追加しない
+		}
+		else if (settings.previewLevel > 0)
+		{
+			ApplyPreviewLod(document, meshLods, bin, settings, separate.get(), &dracoStats);
 		}
 		else
 		{
-			AddLods(document, meshLods, bin, settings, separate.get());
+			AddLods(document, meshLods, bin, settings, separate.get(), &dracoStats);
 		}
 
-		// 4. 書き出し
+		// 4. 元のメッシュもDraco圧縮できる形にし、使われなくなったデータを取り除く (--draco-ready)
+		if (settings.dracoReady)
+		{
+			MakeMeshesDracoReady(document, bin, *separate, originalMeshIds, dracoStats);
+			RemoveUnusedData(document, bin);
+
+			std::cout << "Draco-ready: removed degenerate triangles=" << dracoStats.degenerateTriangles
+				<< " invalid triangles=" << dracoStats.invalidTriangles
+				<< " primitives=" << dracoStats.removedPrimitives
+				<< " meshes=" << dracoStats.removedMeshes << "\n";
+			if (dracoStats.pointLinePrimitives > 0)
+			{
+				std::cerr << "Warning: " << dracoStats.pointLinePrimitives << " point/line primitives are kept;"
+					" glTF-Toolkit cannot Draco-compress them correctly\n";
+			}
+		}
+
+		// 5. 書き出し
 		WriteDocument(document, bin, inPath, outPath);
 
 		std::wcout << L"Saved: " << outPath.wstring() << L"\n";

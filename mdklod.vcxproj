@@ -212,7 +212,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
+    <ClInclude Include="version.h" />
     <ClInclude Include="..\thirdparty\meshoptimizer\src\meshoptimizer.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="mdklod.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
