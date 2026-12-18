@@ -14,6 +14,7 @@ LOD は [`MSFT_lod`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2
 - LOD の段数・削減率・許容誤差・切り替えの画面占有率をコマンドラインで指定可能
 - 既に `MSFT_lod` を持つノードはそのまま保持
 - glTF-Toolkit で Draco 圧縮できない glTF を、圧縮できる形に直す前処理（`--draco-ready`）。LOD の追加と同時にも、前処理だけでも実行可能
+- [Draco](https://github.com/google/draco) によるメッシュ圧縮（`--draco`、`KHR_draco_mesh_compression`）。マルチスレッドで符号化するため、大規模データでも glTF-Toolkit より大幅に高速
 
 ## 出力形式
 
@@ -51,7 +52,8 @@ mdklod <input.gltf|glb> <output.gltf|glb> [options]
 | `--cull <coverage>` | 画面占有率がこれを下回ると描画しない（既定 0 = カリングしない） |
 | `--preview <level>` | 品質確認用モード。`MSFT_lod` を追加せず、各ノードのメッシュを指定レベルの LOD メッシュに差し替えて出力する（1 = LOD1、`--lod` で指定した段数以下） |
 | `--draco-ready` | glTF-Toolkit で Draco 圧縮（`-compress-meshes`）できる形に直す（下記「Draco 圧縮の前処理」参照）。別名 `--separate-vertices` |
-| `--no-lod` | LOD を追加せず、`--draco-ready` の前処理だけを行う（`--draco-ready` と一緒に指定。`--lod` / `--preview` とは併用不可） |
+| `--draco` | メッシュを Draco 圧縮して出力する（下記「Draco 圧縮」参照）。`--draco-ready` の前処理も自動で行う |
+| `--no-lod` | LOD を追加せず、前処理（と Draco 圧縮）だけを行う（`--draco-ready` か `--draco` と一緒に指定。`--lod` / `--preview` とは併用不可） |
 | `-h`, `--help` | ヘルプを表示 |
 
 `--lod` の各値:
@@ -80,6 +82,12 @@ mdklod model.gltf model_lod2.gltf --preview 2
 rem 2 段の LOD、画面占有率 1% 未満はカリング、継ぎ目を固定、GLB で出力
 mdklod model.gltf model_lod.glb --lod 0.4,0.05,0.2 --lod 0.1,0.3,0.05 --cull 0.01 --lock-border
 
+rem LOD を追加し、Draco 圧縮した GLB で出力
+mdklod model.gltf model_lod_draco.glb --draco
+
+rem LOD は追加せず、Draco 圧縮だけを行う
+mdklod model.gltf model_draco.glb --draco --no-lod
+
 rem LOD を追加し、glTF-Toolkit で Draco 圧縮できる形で出力
 mdklod model.gltf model_lod.gltf --draco-ready
 WindowsMRAssetConverter.exe model_lod.gltf -o model_lod_draco.glb -min-version 1809 -compress-meshes
@@ -96,6 +104,9 @@ WindowsMRAssetConverter.exe other_ready.gltf -o other_draco.glb -min-version 180
 - `--preview` では元のメッシュもファイルに残りますが、ノードからは参照されません。指定レベルまで LOD が作られなかったメッシュは、作られた最後の LOD（1 つも無ければ元のメッシュ）で表示されます。
 - `--lock-border` を指定しない場合、マテリアルごとに分かれたプリミティブの境界がわずかにずれ、遠景でひび割れが見えることがあります。
 - 三角形リスト以外のプリミティブを LOD で簡略化しない点は `--draco-ready` 指定時も同じです（ストリップ / ファンは三角形リストに変換したうえで全 LOD で使います）。
+- GLB の JSON チャンクは空白を含まない形で、`.gltf` は読みやすいように整形して書き出します。
+- 終了時に、処理段階ごとの所要時間（`Time: load=… write=…`）を表示します。
+- GLB はファイル全体を 4 GiB 未満にする必要があります（ヘッダーの長さが 32 ビットのため）。超える場合はエラーになるので、`.gltf` で出力してください。
 
 ### Draco 圧縮の前処理（`--draco-ready`）
 
@@ -120,6 +131,18 @@ glTF-Toolkit（WindowsMRAssetConverter）の Draco 圧縮（`-compress-meshes`�
 - 点・線のプリミティブはそのまま残し、警告を表示します。glTF-Toolkit はこれらを正しく圧縮できません（インデックスを持たない場合は圧縮が失敗します）。
 - 既に Draco 圧縮されている（`KHR_draco_mesh_compression` を使っている）入力はエラーになります。
 
+### Draco 圧縮（`--draco`）
+
+`--draco-ready` の前処理を行ったうえで、各プリミティブを Draco で圧縮し、glTF-Toolkit の `-compress-meshes` と同じ形の `KHR_draco_mesh_compression` として出力します。
+
+- 圧縮パラメータは glTF-Toolkit と同じ固定値です（量子化ビット数 POSITION 14 / NORMAL 10 / TEXCOORD 12 / COLOR 8 / その他 12、速度 3（符号化・復号とも）、重複頂点の統合あり）。
+- 元の accessor は `bufferView` を持たなくなり、`count` は Draco で符号化した後の頂点数・インデックス数になります。`KHR_draco_mesh_compression` は `extensionsUsed` と `extensionsRequired` に追加されます。
+- 符号化はプリミティブ単位で CPU のスレッド数だけ並列に行います。出力の順序は入力と同じです。
+- モーフターゲットを持つプリミティブは、ターゲットとの頂点の対応を保つため、重複頂点を統合しない sequential 方式で圧縮します。ターゲット自体は圧縮しません。
+- 点・線のプリミティブと、符号化に失敗したプリミティブは圧縮せずに残し、警告を表示します。
+- 圧縮するのはメッシュだけです。テクスチャの変換など、glTF-Toolkit のその他の変換は行いません。
+- 出力は `.glb` を推奨しますが、`.gltf` + `.bin` でも出力できます。
+
 ## ビルド
 
 ### 必要なもの
@@ -127,6 +150,7 @@ glTF-Toolkit（WindowsMRAssetConverter）の Draco 圧縮（`-compress-meshes`�
 - Visual Studio 2022（プラットフォームツールセット v143）、x64
 - [glTF-SDK](https://github.com/microsoft/glTF-SDK)（CMake でビルド済みのもの）
 - [meshoptimizer](https://github.com/zeux/meshoptimizer)（ソースを直接プロジェクトに含めてビルド）
+- [Draco](https://github.com/google/draco) 1.5.9（CMake でビルド済みのもの）
 
 ### ディレクトリ構成
 
@@ -143,7 +167,12 @@ glTF-Toolkit（WindowsMRAssetConverter）の Draco 圧縮（`-compress-meshes`�
 │           ├─ Debug/GLTFSDK.lib
 │           └─ Release/GLTFSDK.lib
 └─ thirdparty/
-    └─ meshoptimizer/src/     meshoptimizer のソース
+    ├─ meshoptimizer/src/     meshoptimizer のソース
+    └─ draco/
+        ├─ src/               インクルード
+        └─ build/             CMake のビルドディレクトリ（draco/draco_features.h を含む）
+            ├─ Debug/draco.lib
+            └─ Release/draco.lib
 ```
 
 ### 手順
@@ -153,7 +182,13 @@ glTF-Toolkit（WindowsMRAssetConverter）の Draco 圧縮（`-compress-meshes`�
    ```
    git clone https://github.com/zeux/meshoptimizer.git thirdparty/meshoptimizer
    ```
-3. `mdklod.sln` を開き、`x64` の Debug または Release でビルドします。
+3. Draco 1.5.9 を `thirdparty/draco` に取得し、`thirdparty/draco/build` に CMake で Visual Studio ソリューションを生成して、`draco` を Debug / Release でビルドします。
+   ```
+   git clone -b 1.5.9 https://github.com/google/draco.git thirdparty/draco
+   cmake -S thirdparty/draco -B thirdparty/draco/build
+   cmake --build thirdparty/draco/build --config Release --target draco
+   ```
+4. `mdklod.sln` を開き、`x64` の Debug または Release でビルドします。
 
 ## ライセンス
 
@@ -164,3 +199,4 @@ mdklod は [MIT License](LICENSE) で公開しています。
 - glTF-SDK : MIT License
 - RapidJSON : MIT License
 - meshoptimizer : MIT License
+- Draco : Apache License 2.0

@@ -15,6 +15,11 @@
 
 #include <meshoptimizer.h>
 
+#pragma warning(push)
+#pragma warning(disable: 4018 4081 4244 4267 4389 4819)
+#include <draco/compression/encode.h>
+#pragma warning(pop)
+
 #if __EMSCRIPTEN__
 #include <filesystem>
 namespace fs = std::__fs::filesystem;
@@ -31,9 +36,12 @@ namespace fs = std::experimental::filesystem;
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -41,8 +49,17 @@ namespace fs = std::experimental::filesystem;
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 
 using namespace Microsoft::glTF;
 
@@ -90,7 +107,11 @@ namespace
 		// LODメッシュも同じ形で作る
 		bool dracoReady = false;
 
-		// trueならLODを追加しない (--draco-ready の前処理だけを行う)
+		// trueならメッシュをDracoで圧縮する (--draco。KHR_draco_mesh_compression)。--draco-ready の処理も行う。
+		// 圧縮の設定はglTF-Toolkit (-compress-meshes) と同じ固定値
+		bool draco = false;
+
+		// trueならLODを追加しない (--draco-ready の前処理と、--draco の圧縮だけを行う)
 		bool noLod = false;
 	};
 
@@ -127,8 +148,14 @@ namespace
 			L"        remove degenerate triangles (and primitives/meshes left empty),\n"
 			L"        convert non-indexed primitives and triangle strips/fans to indexed triangle lists,\n"
 			L"        and remove data no longer used. Applies to the original meshes and the LOD meshes\n"
+			L"  --draco\n"
+			L"        Compress the meshes with Draco (KHR_draco_mesh_compression), with the same\n"
+			L"        settings as glTF-Toolkit -compress-meshes (quantization: position 14, normal 10,\n"
+			L"        texcoord 12, color 8, other 12; speed 3). Implies --draco-ready.\n"
+			L"        Point and line primitives are kept uncompressed\n"
 			L"  --no-lod\n"
-			L"        Do not add LODs; only do the --draco-ready processing (requires --draco-ready)\n"
+			L"        Do not add LODs; only do the --draco-ready processing and the --draco compression\n"
+			L"        (requires --draco-ready or --draco)\n"
 			L"  -h, --help\n"
 			L"        Show this help\n"
 			L"\n"
@@ -276,6 +303,11 @@ namespace
 			{
 				settings.dracoReady = true;
 			}
+			else if (arg == L"--draco")
+			{
+				settings.draco = true;
+				settings.dracoReady = true;    // 圧縮の前に、プリミティブ毎のaccessorにして縮退三角形を除く
+			}
 			else if (arg == L"--no-lod")
 			{
 				settings.noLod = true;
@@ -290,7 +322,7 @@ namespace
 		{
 			if (!settings.dracoReady)
 			{
-				throw std::invalid_argument("--no-lod requires --draco-ready (otherwise there is nothing to do)");
+				throw std::invalid_argument("--no-lod requires --draco-ready or --draco (otherwise there is nothing to do)");
 			}
 			if (!levels.empty() || settings.previewLevel > 0)
 			{
@@ -311,7 +343,7 @@ namespace
 		if (s.noLod)
 		{
 			std::cout << "LOD settings: no LOD (--no-lod)\n";
-			std::cout << "  draco-ready=on\n";
+			std::cout << "  draco-ready=on draco=" << (s.draco ? "on" : "off") << "\n";
 			return;
 		}
 		std::cout << "LOD settings:\n";
@@ -323,7 +355,8 @@ namespace
 		std::cout << "  min-reduction=" << s.minReduction
 			<< " lock-border=" << (s.lockBorder ? "on" : "off")
 			<< " cull=" << s.cullCoverage
-			<< " draco-ready=" << (s.dracoReady ? "on" : "off") << "\n";
+			<< " draco-ready=" << (s.dracoReady ? "on" : "off")
+			<< " draco=" << (s.draco ? "on" : "off") << "\n";
 		if (s.previewLevel > 0)
 		{
 			std::cout << "  preview: LOD" << s.previewLevel << " only (MSFT_lod is not added)\n";
@@ -334,6 +367,94 @@ namespace
 	// ファイル入出力
 	//--------------------------------------------------------------------------
 
+	// ファイル全体をメモリマップして読むstreambuf。
+	// glTF-SDKはインターリーブされた頂点を1頂点ずつseekして読むため、ifstreamではseekのたびに
+	// バッファが捨てられて非常に遅くなる (122k プリミティブのデータで約5分)。マップならseekはポインタの移動だけで済む
+	class MappedFileStreamBuf : public std::streambuf
+	{
+	public:
+		MappedFileStreamBuf() = default;
+		MappedFileStreamBuf(const MappedFileStreamBuf&) = delete;
+		MappedFileStreamBuf& operator=(const MappedFileStreamBuf&) = delete;
+
+		~MappedFileStreamBuf()
+		{
+			if (m_view) UnmapViewOfFile(m_view);
+			if (m_mapping) CloseHandle(m_mapping);
+			if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
+		}
+
+		// 開けなければ (サイズ0のファイルなど) falseを返す
+		bool Open(const fs::path& path)
+		{
+			m_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+			if (m_file == INVALID_HANDLE_VALUE) return false;
+			LARGE_INTEGER size = {};
+			if (!GetFileSizeEx(m_file, &size) || size.QuadPart <= 0) return false;
+			m_mapping = CreateFileMappingW(m_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+			if (!m_mapping) return false;
+			m_view = MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, 0);
+			if (!m_view) return false;
+			m_begin = static_cast<char*>(m_view);
+			m_size = size.QuadPart;
+			SetWindow(0);
+			return true;
+		}
+
+	protected:
+		int_type underflow() override
+		{
+			const off_type pos = egptr() - m_begin;
+			if (pos >= m_size) return traits_type::eof();
+			SetWindow(pos);
+			return traits_type::to_int_type(*gptr());
+		}
+
+		pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override
+		{
+			if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+			const off_type now = gptr() - m_begin;
+			const off_type target = dir == std::ios_base::beg ? off : dir == std::ios_base::cur ? now + off : m_size + off;
+			if (target < 0 || target > m_size) return pos_type(off_type(-1));
+			SetWindow(target);
+			return pos_type(target);
+		}
+
+		pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+		{
+			return seekoff(off_type(pos), std::ios_base::beg, which);
+		}
+
+	private:
+		// MSVCのstreambufは取得領域の残りをintで持つので、2GBを超える範囲を一度にsetgできない。
+		// posから最大1GBを取得領域にし、読み進めたらunderflowで次の範囲に移る
+		void SetWindow(off_type pos)
+		{
+			const off_type window = std::min<off_type>(m_size - pos, off_type(1) << 30);
+			setg(m_begin + pos, m_begin + pos, m_begin + pos + window);
+		}
+
+		char* m_begin = nullptr;
+		off_type m_size = 0;
+		HANDLE m_file = INVALID_HANDLE_VALUE;
+		HANDLE m_mapping = nullptr;
+		void* m_view = nullptr;
+	};
+
+	class MappedFileStream : public std::istream
+	{
+	public:
+		MappedFileStream() : std::istream(nullptr) {}
+		bool Open(const fs::path& path)
+		{
+			if (!m_buf.Open(path)) return false;
+			rdbuf(&m_buf);  // 状態もgoodに戻る
+			return true;
+		}
+	private:
+		MappedFileStreamBuf m_buf;
+	};
+
 	// 入力側: glTF内の相対URIを入力ファイルのフォルダ基準で開く
 	class StreamReader : public IStreamReader
 	{
@@ -343,6 +464,11 @@ namespace
 		std::shared_ptr<std::istream> GetInputStream(const std::string& filename) const override
 		{
 			auto streamPath = m_pathBase / fs::u8path(filename);
+			auto mapped = std::make_shared<MappedFileStream>();
+			if (mapped->Open(streamPath))
+			{
+				return mapped;
+			}
 			auto stream = std::make_shared<std::ifstream>(streamPath, std::ios_base::binary);
 			if (!stream || !(*stream))
 			{
@@ -676,8 +802,9 @@ namespace
 		return removed;
 	}
 
-	// どこからも使われなくなったaccessorとbufferViewを削除し、バイナリを詰め直す (--draco-ready)
-	void RemoveUnusedData(Document& document, BinaryBuilder& bin)
+	// どこからも使われなくなったaccessorとbufferViewを削除し、バイナリを詰め直す (--draco-ready)。
+	// extraViews : accessorや画像以外から使うbufferView (Draco圧縮したデータ) で、削除しない
+	void RemoveUnusedData(Document& document, BinaryBuilder& bin, const std::set<std::string>& extraViews = {})
 	{
 		for (const auto& name : document.extensionsUsed)
 		{
@@ -738,6 +865,7 @@ namespace
 		{
 			usedBufferViews.insert(image.bufferViewId);
 		}
+		usedBufferViews.insert(extraViews.begin(), extraViews.end());
 		usedBufferViews.erase(std::string());
 
 		const size_t removedAccessors = KeepElements(document.accessors, usedAccessors);
@@ -763,6 +891,347 @@ namespace
 
 		std::cout << "Removed unused data: accessors=" << removedAccessors << " bufferViews=" << removedViews
 			<< " (binary " << before << " -> " << bin.blob.size() << " bytes)\n";
+	}
+
+	//--------------------------------------------------------------------------
+	// Draco圧縮 (--draco)
+	//--------------------------------------------------------------------------
+
+	// 属性の種類 (glTF-Toolkit の GLTFMeshCompressionUtils と同じ対応)
+	draco::GeometryAttribute::Type DracoAttributeType(const std::string& name)
+	{
+		if (name == ACCESSOR_POSITION) return draco::GeometryAttribute::POSITION;
+		if (name == ACCESSOR_NORMAL) return draco::GeometryAttribute::NORMAL;
+		if (name == ACCESSOR_TEXCOORD_0 || name == ACCESSOR_TEXCOORD_1) return draco::GeometryAttribute::TEX_COORD;
+		if (name == ACCESSOR_COLOR_0) return draco::GeometryAttribute::COLOR;
+		return draco::GeometryAttribute::GENERIC;
+	}
+
+	draco::DataType DracoDataType(ComponentType componentType)
+	{
+		switch (componentType)
+		{
+		case COMPONENT_BYTE:           return draco::DT_INT8;
+		case COMPONENT_UNSIGNED_BYTE:  return draco::DT_UINT8;
+		case COMPONENT_SHORT:          return draco::DT_INT16;
+		case COMPONENT_UNSIGNED_SHORT: return draco::DT_UINT16;
+		case COMPONENT_UNSIGNED_INT:   return draco::DT_UINT32;
+		case COMPONENT_FLOAT:          return draco::DT_FLOAT32;
+		default:                       return draco::DT_INVALID;
+		}
+	}
+
+	// 出力バイナリ上のaccessorのデータ
+	struct AccessorData
+	{
+		const uint8_t* data = nullptr;
+		size_t stride = 0;             // 要素の間隔 (バイト)
+		size_t elementSize = 0;        // 1要素のバイト数
+		size_t count = 0;
+		size_t components = 0;
+		ComponentType componentType = COMPONENT_UNKNOWN;
+		bool normalized = false;
+	};
+
+	// bufferViewを持ち、sparseでないaccessorだけを扱う (--draco-ready で作ったaccessorは全てこの形)
+	bool GetAccessorData(const Document& document, const BinaryBuilder& bin, const std::string& accessorId, AccessorData* pData)
+	{
+		const Accessor& accessor = document.accessors.Get(accessorId);
+		if (accessor.bufferViewId.empty() || accessor.sparse.count > 0)
+		{
+			return false;
+		}
+		const BufferView& view = document.bufferViews.Get(accessor.bufferViewId);
+		pData->components = Accessor::GetTypeCount(accessor.type);
+		pData->componentType = accessor.componentType;
+		pData->normalized = accessor.normalized;
+		pData->elementSize = Accessor::GetComponentTypeSize(accessor.componentType) * pData->components;
+		pData->stride = view.byteStride.HasValue() ? view.byteStride.Get() : pData->elementSize;
+		pData->count = accessor.count;
+		const size_t offset = view.byteOffset + accessor.byteOffset;
+		if (pData->elementSize == 0 || pData->stride < pData->elementSize
+			|| (pData->count > 0 && offset + (pData->count - 1) * pData->stride + pData->elementSize > bin.blob.size()))
+		{
+			return false;
+		}
+		pData->data = bin.blob.data() + offset;
+		return true;
+	}
+
+	// プリミティブ1つ分の圧縮の入力と結果。スレッドごとに別のジョブを処理する
+	struct DracoJob
+	{
+		std::string meshId;
+		size_t primitive = 0;
+		bool sequential = false;       // モーフターゲットがあるとき: 頂点の順番と数を保つ (ターゲットは非圧縮のまま残るため)
+		AccessorData indices;
+		std::vector<std::pair<std::string, AccessorData>> attributes;    // 属性名 → データ
+
+		bool ok = false;
+		std::string error;
+		std::vector<uint8_t> encoded;
+		std::map<std::string, int> uniqueIds;                            // 属性名 → Dracoの属性ID
+		size_t points = 0;             // 圧縮後の頂点数 (属性accessorのcountにする)
+		size_t faces = 0;              // 圧縮後の三角形数 (インデックスaccessorのcountは ×3)
+	};
+
+	// 圧縮した結果。KHR_draco_mesh_compression はbufferViewを番号で書くので、不要なデータを削除した後で書き込む
+	struct DracoPrimitive
+	{
+		std::string meshId;
+		size_t primitive = 0;
+		std::string bufferViewId;
+		std::map<std::string, int> uniqueIds;
+	};
+
+	struct DracoStats
+	{
+		size_t compressed = 0;         // 圧縮したプリミティブ
+		size_t failed = 0;             // 圧縮に失敗したので非圧縮で残したプリミティブ
+		size_t skipped = 0;            // 三角形でない、または扱えないaccessorなので非圧縮で残したプリミティブ
+		uint64_t inputBytes = 0;       // 圧縮したプリミティブの元のインデックスと頂点属性の大きさ
+		uint64_t outputBytes = 0;      // 圧縮後の大きさ
+		unsigned threads = 0;
+		double seconds = 0.0;
+	};
+
+	uint32_t ReadIndex(const uint8_t* p, ComponentType componentType)
+	{
+		switch (componentType)
+		{
+		case COMPONENT_UNSIGNED_BYTE:  return *p;
+		case COMPONENT_UNSIGNED_SHORT: { uint16_t v; std::memcpy(&v, p, sizeof(v)); return v; }
+		default:                       { uint32_t v; std::memcpy(&v, p, sizeof(v)); return v; }
+		}
+	}
+
+	// 1つのプリミティブをDracoで符号化する。設定はglTF-Toolkit (-compress-meshes) と同じ
+	void EncodeDracoJob(DracoJob& job)
+	{
+		try
+		{
+			draco::Mesh mesh;
+			const size_t faceCount = job.indices.count / 3;
+			const size_t pointCount = job.attributes.empty() ? 0 : job.attributes.front().second.count;
+			mesh.SetNumFaces(faceCount);
+			for (size_t f = 0; f < faceCount; ++f)
+			{
+				draco::Mesh::Face face;
+				for (int k = 0; k < 3; ++k)
+				{
+					const uint32_t index = ReadIndex(job.indices.data + (f * 3 + k) * job.indices.stride, job.indices.componentType);
+					if (index >= pointCount)
+					{
+						job.error = "index out of range";
+						return;
+					}
+					face[k] = index;
+				}
+				mesh.SetFace(draco::FaceIndex(static_cast<uint32_t>(f)), face);
+			}
+
+			for (const auto& [name, attr] : job.attributes)
+			{
+				if (attr.count != pointCount)
+				{
+					job.error = "inconsistent vertex count in " + name;
+					return;
+				}
+				draco::PointAttribute pointAttribute;
+				pointAttribute.Init(DracoAttributeType(name), static_cast<int8_t>(attr.components), DracoDataType(attr.componentType),
+					attr.normalized, static_cast<int64_t>(attr.elementSize));
+				const int id = mesh.AddAttribute(pointAttribute, true, static_cast<uint32_t>(attr.count));
+				draco::PointAttribute* pAttribute = mesh.attribute(id);
+				for (uint32_t v = 0; v < static_cast<uint32_t>(attr.count); ++v)
+				{
+					pAttribute->SetAttributeValue(pAttribute->mapped_index(draco::PointIndex(v)), attr.data + v * attr.stride);
+				}
+				if (mesh.num_points() == 0)
+				{
+					mesh.set_num_points(static_cast<uint32_t>(attr.count));
+				}
+				job.uniqueIds[name] = static_cast<int>(pAttribute->unique_id());
+			}
+
+			draco::Encoder encoder;
+			encoder.SetAttributeQuantization(draco::GeometryAttribute::POSITION, 14);
+			encoder.SetAttributeQuantization(draco::GeometryAttribute::TEX_COORD, 12);
+			encoder.SetAttributeQuantization(draco::GeometryAttribute::NORMAL, 10);
+			encoder.SetAttributeQuantization(draco::GeometryAttribute::COLOR, 8);
+			encoder.SetAttributeQuantization(draco::GeometryAttribute::GENERIC, 12);
+			encoder.SetSpeedOptions(3, 3);
+			encoder.SetTrackEncodedProperties(true);
+			if (job.sequential)
+			{
+				// ターゲットのaccessorと対応が崩れないよう、重複をまとめず順番どおりに符号化する
+				encoder.SetEncodingMethod(draco::MESH_SEQUENTIAL_ENCODING);
+			}
+			else
+			{
+				mesh.DeduplicateAttributeValues();
+				mesh.DeduplicatePointIds();
+			}
+
+			draco::EncoderBuffer buffer;
+			const draco::Status status = encoder.EncodeMeshToBuffer(mesh, &buffer);
+			if (!status.ok())
+			{
+				job.error = status.error_msg_string();
+				return;
+			}
+			job.points = encoder.num_encoded_points();
+			job.faces = encoder.num_encoded_faces();
+			if (job.faces == 0)
+			{
+				job.error = "no faces left after encoding";
+				return;
+			}
+			job.encoded.assign(reinterpret_cast<const uint8_t*>(buffer.data()), reinterpret_cast<const uint8_t*>(buffer.data()) + buffer.size());
+			job.ok = true;
+		}
+		catch (const std::exception& ex)
+		{
+			job.error = ex.what();
+		}
+	}
+
+	// 全メッシュの三角形のプリミティブをDracoで圧縮する (--draco)。--draco-ready の処理の後に呼ぶこと (プリミティブ毎のaccessorになっている)。
+	// 圧縮したデータは新しいbufferViewに置き、元のaccessorはbufferViewを外して圧縮後の数にする (glTF-Toolkitと同じ形)。
+	// プリミティブは独立しているので、複数のスレッドで並列に符号化する (結果の並びは入力と同じ)
+	std::vector<DracoPrimitive> CompressMeshesDraco(Document& document, BinaryBuilder& bin, DracoStats& stats)
+	{
+		const auto start = std::chrono::steady_clock::now();
+
+		std::vector<DracoJob> jobs;
+		for (const auto& mesh : document.meshes.Elements())
+		{
+			for (size_t i = 0; i < mesh.primitives.size(); ++i)
+			{
+				const MeshPrimitive& primitive = mesh.primitives[i];
+				if (primitive.mode != MESH_TRIANGLES || primitive.indicesAccessorId.empty())
+				{
+					++stats.skipped;    // 点・線 (警告は --draco-ready の結果で表示する)
+					continue;
+				}
+				DracoJob job;
+				job.meshId = mesh.id;
+				job.primitive = i;
+				job.sequential = !primitive.targets.empty();
+				bool ok = GetAccessorData(document, bin, primitive.indicesAccessorId, &job.indices) && job.indices.components == 1;
+				for (const auto& attribute : primitive.attributes)
+				{
+					AccessorData data;
+					ok = ok && GetAccessorData(document, bin, attribute.second, &data) && DracoDataType(data.componentType) != draco::DT_INVALID;
+					job.attributes.emplace_back(attribute.first, data);
+				}
+				if (!ok || job.attributes.empty())
+				{
+					std::cerr << "Warning: mesh " << mesh.id << " primitive " << i << " is kept uncompressed (unsupported accessor)\n";
+					++stats.skipped;
+					continue;
+				}
+				jobs.push_back(std::move(job));
+			}
+		}
+
+		// 符号化 (並列)
+		std::atomic<size_t> next(0);
+		const unsigned threadCount = static_cast<unsigned>((std::max)(size_t(1),
+			(std::min)(static_cast<size_t>((std::max)(1u, std::thread::hardware_concurrency())), jobs.size())));
+		std::vector<std::thread> threads;
+		for (unsigned t = 0; t < threadCount; ++t)
+		{
+			threads.emplace_back([&]()
+			{
+				for (size_t j; (j = next++) < jobs.size(); )
+				{
+					EncodeDracoJob(jobs[j]);
+				}
+			});
+		}
+		for (auto& thread : threads)
+		{
+			thread.join();
+		}
+		stats.threads = threadCount;
+
+		// 結果を入力の順に書き込む (bin.Append でbinの中身が移動するので、これ以降は入力のポインタを使わない)
+		std::vector<DracoPrimitive> result;
+		for (auto& job : jobs)
+		{
+			if (!job.ok)
+			{
+				std::cerr << "Warning: mesh " << job.meshId << " primitive " << job.primitive << " is kept uncompressed (Draco: " << job.error << ")\n";
+				++stats.failed;
+				continue;
+			}
+
+			stats.inputBytes += job.indices.count * job.indices.elementSize;
+			for (const auto& attribute : job.attributes)
+			{
+				stats.inputBytes += attribute.second.count * attribute.second.elementSize;
+			}
+			stats.outputBytes += job.encoded.size();
+
+			BufferView view = bin.Append(job.encoded.data(), job.encoded.size());
+			const std::string viewId = document.bufferViews.Append(std::move(view), AppendIdPolicy::GenerateOnEmpty).id;
+			std::vector<uint8_t>().swap(job.encoded);
+
+			const MeshPrimitive& primitive = document.meshes.Get(job.meshId).primitives[job.primitive];
+			Accessor indices = document.accessors.Get(primitive.indicesAccessorId);
+			indices.bufferViewId.clear();
+			indices.byteOffset = 0;
+			indices.count = job.faces * 3;
+			document.accessors.Replace(std::move(indices));
+			for (const auto& attribute : primitive.attributes)
+			{
+				Accessor accessor = document.accessors.Get(attribute.second);
+				accessor.bufferViewId.clear();
+				accessor.byteOffset = 0;
+				accessor.count = job.points;
+				document.accessors.Replace(std::move(accessor));
+			}
+
+			result.push_back({ job.meshId, job.primitive, viewId, std::move(job.uniqueIds) });
+			++stats.compressed;
+		}
+
+		stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		return result;
+	}
+
+	// 圧縮したプリミティブに KHR_draco_mesh_compression を書き込む。bufferViewの番号が変わらなくなってから (RemoveUnusedData の後に) 呼ぶ
+	void ApplyDracoExtensions(Document& document, const std::vector<DracoPrimitive>& primitives)
+	{
+		const char* const name = "KHR_draco_mesh_compression";
+		std::map<std::string, Mesh> meshes;
+		for (const auto& p : primitives)
+		{
+			auto it = meshes.find(p.meshId);
+			if (it == meshes.end())
+			{
+				it = meshes.emplace(p.meshId, document.meshes.Get(p.meshId)).first;
+			}
+			std::ostringstream json;
+			json << "{\"bufferView\":" << document.bufferViews.GetIndex(p.bufferViewId) << ",\"attributes\":{";
+			bool first = true;
+			for (const auto& [attribute, id] : p.uniqueIds)
+			{
+				json << (first ? "" : ",") << "\"" << attribute << "\":" << id;
+				first = false;
+			}
+			json << "}}";
+			it->second.primitives[p.primitive].extensions[name] = json.str();
+		}
+		for (auto& [id, mesh] : meshes)
+		{
+			document.meshes.Replace(std::move(mesh));
+		}
+		if (!primitives.empty())
+		{
+			document.extensionsUsed.insert(name);
+			document.extensionsRequired.insert(name);
+		}
 	}
 
 	//--------------------------------------------------------------------------
@@ -1523,6 +1992,56 @@ namespace
 		}
 	}
 
+	// GLBを書き出す (ヘッダー、JSONチャンク、BINチャンク)。
+	// glTF SDK の GLBResourceWriter は、バイナリを一度stringstreamにコピーする (メモリが2倍要る) うえ、
+	// 4GiBを超えると長さが黙って切り捨てられて壊れたファイルになるので使わない。
+	// GLBのヘッダーとチャンクの長さは32ビットなので、ファイル全体で4GiB未満でなければならない
+	void WriteGlb(const fs::path& path, const std::string& json, const std::vector<uint8_t>& binary)
+	{
+		const uint64_t jsonPadding = (4 - json.size() % 4) % 4;
+		const uint64_t jsonLength = json.size() + jsonPadding;
+		const uint64_t binaryPadding = (4 - binary.size() % 4) % 4;
+		const uint64_t binaryLength = binary.size() + binaryPadding;
+		const uint64_t total = 12 + 8 + jsonLength + (binary.empty() ? 0 : 8 + binaryLength);
+		if (total > 0xFFFFFFFFull)
+		{
+			std::ostringstream message;
+			message << "the output is " << total / 1073741824.0 << " GiB, larger than the GLB limit of 4 GiB; write .gltf instead";
+			throw std::runtime_error(message.str());
+		}
+
+		std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+		if (!stream)
+		{
+			throw std::runtime_error("Failed to open: " + path.u8string());
+		}
+		auto writeU32 = [&](uint32_t value) { stream.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+
+		stream.write("glTF", 4);
+		writeU32(2);
+		writeU32(static_cast<uint32_t>(total));
+
+		writeU32(static_cast<uint32_t>(jsonLength));
+		stream.write("JSON", 4);
+		stream.write(json.data(), json.size());
+		stream.write("   ", static_cast<std::streamsize>(jsonPadding));    // JSONチャンクは空白で埋める
+
+		if (!binary.empty())
+		{
+			writeU32(static_cast<uint32_t>(binaryLength));
+			stream.write("BIN\0", 4);
+			stream.write(reinterpret_cast<const char*>(binary.data()), static_cast<std::streamsize>(binary.size()));
+			const char zeros[4] = {};
+			stream.write(zeros, static_cast<std::streamsize>(binaryPadding));
+		}
+
+		stream.close();
+		if (!stream)
+		{
+			throw std::runtime_error("Failed to write: " + path.u8string());
+		}
+	}
+
 	void WriteDocument(Document& document, BinaryBuilder& bin, const fs::path& inPath, const fs::path& outPath)
 	{
 		const fs::path outDir = outPath.parent_path();
@@ -1536,20 +2055,9 @@ namespace
 		buffer.id = bin.bufferId;
 		buffer.byteLength = bin.blob.size();
 
-		std::unique_ptr<GLBResourceWriter> glbWriter;
-
 		if (glb)
 		{
-			// GLB: バイナリチャンクに書き込む (buffer.uriは空)
-			glbWriter = std::make_unique<GLBResourceWriter>(streamWriter);
-			BufferView whole;
-			whole.bufferId = GLB_BUFFER_ID;
-			whole.byteOffset = 0;
-			whole.byteLength = bin.blob.size();
-			if (!bin.blob.empty())
-			{
-				glbWriter->Write(whole, bin.blob.data());
-			}
+			// GLB: バイナリはBINチャンクに書く (buffer.uriは空)。書き出しは下の WriteGlb で行う
 		}
 		else
 		{
@@ -1567,11 +2075,12 @@ namespace
 
 		CopyExternalImages(document, inPath.parent_path(), outDir);
 
-		const std::string manifest = Serialize(document, SerializeFlags::Pretty);
+		// GLBのJSONは人が読まないので空白を入れない (大規模なデータではJSONが大きく、4GiBの制限にも効く)
+		const std::string manifest = Serialize(document, glb ? SerializeFlags::None : SerializeFlags::Pretty);
 
 		if (glb)
 		{
-			glbWriter->Flush(manifest, outFileName);
+			WriteGlb(outPath, manifest, bin.blob);
 		}
 		else
 		{
@@ -1632,8 +2141,19 @@ int _tmain(int argc, _TCHAR* argv[])
 			return -1;
 		}
 
+		// 段階ごとの所要時間 (最後に表示する)
+		std::vector<std::pair<const char*, double>> times;
+		auto lapStart = std::chrono::steady_clock::now();
+		auto lap = [&](const char* name)
+		{
+			const auto now = std::chrono::steady_clock::now();
+			times.emplace_back(name, std::chrono::duration<double>(now - lapStart).count());
+			lapStart = now;
+		};
+
 		std::unique_ptr<GLTFResourceReader> reader;
 		Document document = LoadDocument(inPath, reader);
+		lap("load");
 
 		std::cout << "Loaded: meshes=" << document.meshes.Size()
 			<< " nodes=" << document.nodes.Size()
@@ -1669,6 +2189,7 @@ int _tmain(int argc, _TCHAR* argv[])
 					meshLods.emplace(meshId, std::move(lod));
 				}
 			}
+			lap("simplify");
 		}
 
 		// --draco-ready では全メッシュの頂点データとインデックスも詰め直し前に読んでおく
@@ -1682,12 +2203,15 @@ int _tmain(int argc, _TCHAR* argv[])
 			{
 				originalMeshIds.push_back(mesh.id);
 			}
+			lap("read source");
 		}
 
 		// 2. 既存データを1つのバッファに詰め直す
 		BinaryBuilder bin;
 		bin.bufferId = IsGlb(outPath) ? GLB_BUFFER_ID : "0";
 		RepackBuffers(document, *reader, bin);
+		reader.reset();
+		lap("repack");
 
 		// 3. LODメッシュ/ノードを追加してMSFT_lodを設定
 		//    (確認用モードでは各ノードのメッシュを指定レベルのLODに差し替えるだけ)
@@ -1703,28 +2227,65 @@ int _tmain(int argc, _TCHAR* argv[])
 		{
 			AddLods(document, meshLods, bin, settings, separate.get(), &dracoStats);
 		}
+		if (!settings.noLod)
+		{
+			lap("add LODs");
+		}
 
 		// 4. 元のメッシュもDraco圧縮できる形にし、使われなくなったデータを取り除く (--draco-ready)
 		if (settings.dracoReady)
 		{
 			MakeMeshesDracoReady(document, bin, *separate, originalMeshIds, dracoStats);
-			RemoveUnusedData(document, bin);
+			separate.reset();    // 元の頂点データはもう要らない
+			lap("draco-ready");
+
+			// 5. Dracoで圧縮する (--draco)。圧縮前のaccessorのデータは使われなくなるので、次の RemoveUnusedData で取り除かれる
+			std::vector<DracoPrimitive> dracoPrimitives;
+			DracoStats compressStats;
+			std::set<std::string> dracoViews;
+			if (settings.draco)
+			{
+				dracoPrimitives = CompressMeshesDraco(document, bin, compressStats);
+				for (const auto& p : dracoPrimitives)
+				{
+					dracoViews.insert(p.bufferViewId);
+				}
+				lap("draco");
+			}
+
+			RemoveUnusedData(document, bin, dracoViews);
+			ApplyDracoExtensions(document, dracoPrimitives);
+			lap("remove unused");
 
 			std::cout << "Draco-ready: removed degenerate triangles=" << dracoStats.degenerateTriangles
 				<< " invalid triangles=" << dracoStats.invalidTriangles
 				<< " primitives=" << dracoStats.removedPrimitives
 				<< " meshes=" << dracoStats.removedMeshes << "\n";
+			if (settings.draco)
+			{
+				std::cout << "Draco: compressed primitives=" << compressStats.compressed
+					<< " (kept uncompressed: failed=" << compressStats.failed << " skipped=" << compressStats.skipped << ")"
+					<< " data " << compressStats.inputBytes / 1048576.0 << " MB -> " << compressStats.outputBytes / 1048576.0 << " MB"
+					<< " in " << compressStats.seconds << " s (" << compressStats.threads << " threads)\n";
+			}
 			if (dracoStats.pointLinePrimitives > 0)
 			{
-				std::cerr << "Warning: " << dracoStats.pointLinePrimitives << " point/line primitives are kept;"
-					" glTF-Toolkit cannot Draco-compress them correctly\n";
+				std::cerr << "Warning: " << dracoStats.pointLinePrimitives << " point/line primitives are kept"
+					<< (settings.draco ? " uncompressed\n" : "; glTF-Toolkit cannot Draco-compress them correctly\n");
 			}
 		}
 
-		// 5. 書き出し
+		// 6. 書き出し
 		WriteDocument(document, bin, inPath, outPath);
+		lap("write");
 
 		std::wcout << L"Saved: " << outPath.wstring() << L"\n";
+		std::cout << "Time:";
+		for (const auto& [name, seconds] : times)
+		{
+			std::cout << " " << name << "=" << std::fixed << std::setprecision(1) << seconds << "s";
+		}
+		std::cout << "\n";
 	}
 	catch (const std::exception& ex)
 	{
